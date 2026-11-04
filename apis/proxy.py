@@ -7,6 +7,9 @@ from urllib.parse import urlparse, urljoin, quote
 import logging
 import re
 from bs4 import BeautifulSoup
+from core.safe_http import (
+    FORWARDED_HEADERS, ResponseTooLarge, UnsafeURLError, fetch_public_url, validate_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,87 +193,51 @@ def rewrite_css_urls(css_content: str, base_url: str) -> str:
         return css_content
 
 def is_domain_allowed(url: str) -> bool:
-    """
-    检查域名是否在允许列表中（安全加固：增加协议和内网IP检查）
-
-    Args:
-        url: 目标URL
-
-    Returns:
-        bool: 是否允许代理
-    """
+    """Check URL syntax and hostname; the transport validates the connection IP."""
     if ALLOWED_DOMAINS is None:
-        return False  # 安全加固：默认拒绝而非允许
-
-    try:
-        parsed = urlparse(url)
-
-        # 1. 只允许http/https协议
-        if parsed.scheme not in ['http', 'https']:
-            logger.warning(f"拒绝非HTTP(S)协议: {parsed.scheme}")
-            return False
-
-        # 2. 禁止访问内网IP和特殊IP
-        import ipaddress
-        import socket
-
-        hostname = parsed.hostname
-        if hostname:
-            try:
-                # 尝试解析域名
-                ip_str = socket.gethostbyname(hostname)
-                ip = ipaddress.ip_address(ip_str)
-
-                # 禁止私有IP、回环IP、链路本地IP
-                if ip.is_private or ip.is_loopback or ip.is_link_local:
-                    logger.warning(f"拒绝内网IP访问: {hostname} -> {ip}")
-                    return False
-            except (socket.gaierror, ValueError):
-                # 域名解析失败或不是IP，继续检查域名白名单
-                pass
-
-        # 3. 检查域名白名单
-        domain = parsed.netloc
-        # 移除端口号
-        domain = domain.split(':')[0]
-
-        if domain not in ALLOWED_DOMAINS:
-            logger.warning(f"域名不在白名单中: {domain}")
-            return False
-
-        return True
-
-    except Exception as e:
-        logger.error(f"域名检查异常: {str(e)}")
         return False
+    try:
+        validate_url(url, ALLOWED_DOMAINS)
+        return True
+    except UnsafeURLError:
+        return False
+
+
+def forwarded_headers(request: Request):
+    headers = {
+        name: value for name, value in request.headers.items()
+        if name.lower() in FORWARDED_HEADERS
+    }
+    headers.setdefault("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+    return headers
 
 
 @router.get("/{path:path}")
 async def proxy_get_request(path: str, request: Request):
     """
     代理 GET 请求
-    
+
     代理外部 URL 的请求，解决 iframe 跨域限制
-    
+
     Args:
         path: 代理的路径
         request: FastAPI 请求对象
-        
+
     Returns:
         Response: 代理的响应内容
     """
     # 从查询参数中获取目标 URL
     target_url = request.query_params.get("url")
-    
+
     logger.info(f"收到代理请求: {target_url}")
-    
+
     if not target_url:
         return Response(
             content="Missing 'url' parameter",
             status_code=400,
             media_type="text/plain"
         )
-    
+
     # 检查域名白名单
     if not is_domain_allowed(target_url):
         logger.warning(f"尝试代理不允许的域名: {target_url}")
@@ -279,98 +246,86 @@ async def proxy_get_request(path: str, request: Request):
             status_code=403,
             media_type="text/plain"
         )
-    
+
     try:
         # 获取客户端请求头
-        headers = dict(request.headers)
-        
-        # 移除不应该转发的头
-        headers.pop('host', None)
-        headers.pop('content-length', None)
-        headers.pop('content-encoding', None)
-        headers.pop('transfer-encoding', None)
-        
-        # 添加用户代理（避免被反爬虫拦截）
-        headers['User-Agent'] = headers.get('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36')
-        
-        # 获取查询参数（除了 url 参数）
+        headers = forwarded_headers(request)
+
         query_params = dict(request.query_params)
         query_params.pop('url', None)
-        
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0),
-            follow_redirects=True,
-            verify=True  # 安全加固：启用SSL证书验证
-        ) as client:
-            # 发起代理请求
-            response = await client.get(
-                target_url,
-                headers=headers,
-                params=query_params if query_params else None
-            )
-            
-            # 构建响应
-            content = response.content
-            content_type = response.headers.get('content-type', 'text/html')
-            
-            logger.info(f"代理请求: {target_url}")
-            logger.info(f"响应类型: {content_type}")
-            
-            # 处理 HTML 内容 - 重写相对路径
-            if 'html' in content_type.lower():
-                try:
-                    # 解码内容
-                    encoding = response.encoding or 'utf-8'
-                    html_content = content.decode(encoding, errors='ignore')
-                    
-                    # 重写相对 URL
-                    html_content = rewrite_relative_urls(html_content, target_url)
-                    
-                    # 重新编码
-                    content = html_content.encode(encoding)
-                    logger.info("HTML 内容处理完成")
-                except Exception as e:
-                    logger.error(f"处理 HTML 内容失败: {str(e)}", exc_info=True)
-            
-            # 处理 CSS 内容
-            elif 'css' in content_type.lower():
-                try:
-                    base_dir = get_base_directory(target_url)
-                    encoding = response.encoding or 'utf-8'
-                    css_content = content.decode(encoding, errors='ignore')
-                    
-                    # 重写 CSS 中的 url()
-                    css_content = rewrite_css_urls(css_content, base_dir)
-                    
-                    content = css_content.encode(encoding)
-                    logger.info("CSS 内容处理完成")
-                except Exception as e:
-                    logger.error(f"处理 CSS 内容失败: {str(e)}", exc_info=True)
-            
-            response_headers = dict(response.headers)
-            
-            # 移除不应该返回的头
-            response_headers.pop('content-encoding', None)
-            response_headers.pop('transfer-encoding', None)
-            response_headers.pop('content-length', None)
-            
-            # 添加 CORS 相关头
-            response_headers['Access-Control-Allow-Origin'] = '*'
-            response_headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-            response_headers['Access-Control-Allow-Headers'] = '*'
-            
-            # 针对微信公众号文章的特殊处理
-            # 添加一些安全相关的头，允许在 iframe 中显示
-            response_headers['X-Frame-Options'] = 'ALLOWALL'
-            response_headers['Content-Security-Policy'] = "frame-ancestors *"
-            
-            return Response(
-                content=content,
-                status_code=response.status_code,
-                headers=response_headers,
-                media_type=content_type
-            )
-            
+
+        response = await fetch_public_url(
+            target_url, method="GET", headers=headers,
+            params=query_params if query_params else None,
+            allowed_hosts=ALLOWED_DOMAINS,
+        )
+        target_url = str(response.url)
+
+        content = response.content
+        content_type = response.headers.get('content-type', 'text/html')
+
+        logger.info(f"代理请求: {target_url}")
+        logger.info(f"响应类型: {content_type}")
+
+        # 处理 HTML 内容 - 重写相对路径
+        if 'html' in content_type.lower():
+            try:
+                # 解码内容
+                encoding = response.encoding or 'utf-8'
+                html_content = content.decode(encoding, errors='ignore')
+
+                # 重写相对 URL
+                html_content = rewrite_relative_urls(html_content, target_url)
+
+                # 重新编码
+                content = html_content.encode(encoding)
+                logger.info("HTML 内容处理完成")
+            except Exception as e:
+                logger.error(f"处理 HTML 内容失败: {str(e)}", exc_info=True)
+
+        # 处理 CSS 内容
+        elif 'css' in content_type.lower():
+            try:
+                base_dir = get_base_directory(target_url)
+                encoding = response.encoding or 'utf-8'
+                css_content = content.decode(encoding, errors='ignore')
+
+                # 重写 CSS 中的 url()
+                css_content = rewrite_css_urls(css_content, base_dir)
+
+                content = css_content.encode(encoding)
+                logger.info("CSS 内容处理完成")
+            except Exception as e:
+                logger.error(f"处理 CSS 内容失败: {str(e)}", exc_info=True)
+
+        response_headers = dict(response.headers)
+
+        # 移除不应该返回的头
+        response_headers.pop('content-encoding', None)
+        response_headers.pop('transfer-encoding', None)
+        response_headers.pop('content-length', None)
+
+        # 添加 CORS 相关头
+        response_headers['Access-Control-Allow-Origin'] = '*'
+        response_headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+        response_headers['Access-Control-Allow-Headers'] = '*'
+
+        # 针对微信公众号文章的特殊处理
+        # 添加一些安全相关的头，允许在 iframe 中显示
+        response_headers['X-Frame-Options'] = 'ALLOWALL'
+        response_headers['Content-Security-Policy'] = "frame-ancestors *"
+
+        return Response(
+            content=content,
+            status_code=response.status_code,
+            headers=response_headers,
+            media_type=content_type
+        )
+
+    except UnsafeURLError:
+        return Response(content="Destination not allowed", status_code=403, media_type="text/plain")
+    except ResponseTooLarge:
+        return Response(content="Upstream response is too large", status_code=413, media_type="text/plain")
     except httpx.TimeoutException:
         logger.error(f"代理请求超时: {target_url}")
         return Response(
@@ -381,8 +336,8 @@ async def proxy_get_request(path: str, request: Request):
     except Exception as e:
         logger.error(f"代理请求失败: {target_url}, 错误: {str(e)}")
         return Response(
-            content=f"Proxy error: {str(e)}",
-            status_code=500,
+            content="Upstream request failed",
+            status_code=502,
             media_type="text/plain"
         )
 
@@ -405,24 +360,24 @@ async def proxy_options_request(path: str, request: Request):
 async def proxy_post_request(path: str, request: Request):
     """
     代理 POST 请求
-    
+
     Args:
         path: 代理的路径
         request: FastAPI 请求对象
-        
+
     Returns:
         Response: 代理的响应内容
     """
     # 从查询参数中获取目标 URL
     target_url = request.query_params.get("url")
-    
+
     if not target_url:
         return Response(
             content="Missing 'url' parameter",
             status_code=400,
             media_type="text/plain"
         )
-    
+
     # 检查域名白名单
     if not is_domain_allowed(target_url):
         logger.warning(f"尝试代理不允许的域名: {target_url}")
@@ -431,61 +386,48 @@ async def proxy_post_request(path: str, request: Request):
             status_code=403,
             media_type="text/plain"
         )
-    
+
     try:
         # 获取请求体
         body = await request.body()
-        
+
         # 获取客户端请求头
-        headers = dict(request.headers)
-        
-        # 移除不应该转发的头
-        headers.pop('host', None)
-        headers.pop('content-length', None)
-        headers.pop('content-encoding', None)
-        headers.pop('transfer-encoding', None)
-        
-        # 添加用户代理
-        headers['User-Agent'] = headers.get('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36')
-        
-        # 获取查询参数（除了 url 参数）
+        headers = forwarded_headers(request)
+
         query_params = dict(request.query_params)
         query_params.pop('url', None)
-        
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0),
-            follow_redirects=True,
-            verify=True  # 安全加固：启用SSL证书验证
-        ) as client:
-            # 发起代理请求
-            response = await client.post(
-                target_url,
-                content=body,
-                headers=headers,
-                params=query_params if query_params else None
-            )
-            
-            # 构建响应
-            content = response.content
-            response_headers = dict(response.headers)
-            
-            # 移除不应该返回的头
-            response_headers.pop('content-encoding', None)
-            response_headers.pop('transfer-encoding', None)
-            response_headers.pop('content-length', None)
-            
-            # 添加 CORS 相关头
-            response_headers['Access-Control-Allow-Origin'] = '*'
-            response_headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-            response_headers['Access-Control-Allow-Headers'] = '*'
-            
-            return Response(
-                content=content,
-                status_code=response.status_code,
-                headers=response_headers,
-                media_type=response.headers.get('content-type', 'text/html')
-            )
-            
+
+        response = await fetch_public_url(
+            target_url, method="POST", headers=headers,
+            params=query_params if query_params else None,
+            allowed_hosts=ALLOWED_DOMAINS, content=body,
+        )
+        target_url = str(response.url)
+
+        content = response.content
+        response_headers = dict(response.headers)
+
+        # 移除不应该返回的头
+        response_headers.pop('content-encoding', None)
+        response_headers.pop('transfer-encoding', None)
+        response_headers.pop('content-length', None)
+
+        # 添加 CORS 相关头
+        response_headers['Access-Control-Allow-Origin'] = '*'
+        response_headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+        response_headers['Access-Control-Allow-Headers'] = '*'
+
+        return Response(
+            content=content,
+            status_code=response.status_code,
+            headers=response_headers,
+            media_type=response.headers.get('content-type', 'text/html')
+        )
+
+    except UnsafeURLError:
+        return Response(content="Destination not allowed", status_code=403, media_type="text/plain")
+    except ResponseTooLarge:
+        return Response(content="Upstream response is too large", status_code=413, media_type="text/plain")
     except httpx.TimeoutException:
         logger.error(f"代理请求超时: {target_url}")
         return Response(
@@ -496,7 +438,7 @@ async def proxy_post_request(path: str, request: Request):
     except Exception as e:
         logger.error(f"代理请求失败: {target_url}, 错误: {str(e)}")
         return Response(
-            content=f"Proxy error: {str(e)}",
-            status_code=500,
+            content="Upstream request failed",
+            status_code=502,
             media_type="text/plain"
         )
