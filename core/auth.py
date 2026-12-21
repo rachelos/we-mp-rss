@@ -168,7 +168,9 @@ def hash_secret_key(secret_key: str) -> str:
 
 def verify_secret_key(plain_secret: str, hashed_secret: str) -> bool:
     """验证 Secret Key 是否匹配"""
-    return hashlib.sha256(plain_secret.encode()).hexdigest() == hashed_secret
+    if not isinstance(plain_secret, str) or not isinstance(hashed_secret, str):
+        return False
+    return secrets.compare_digest(hashlib.sha256(plain_secret.encode()).hexdigest(), hashed_secret)
 
 def get_login_attempts(username: str) -> int:
     """获取用户登录失败次数"""
