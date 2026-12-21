@@ -4,6 +4,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from core.auth import get_current_user_or_ak
 from core.db import DB
+from core.safe_http import ResponseTooLarge, UnsafeURLError, fetch_public_url
 from .base import success_response, error_response,BaseResponse
 from datetime import datetime
 from typing import Optional, List, Literal, Any
@@ -15,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 import io
 import uuid
 import base64
+import warnings
+import httpx
 
 # 导入导出工具
 from tools.mdtools.export import export_md_to_doc, process_articles
@@ -694,8 +697,6 @@ async def crop_image(
     - return_base64: 是否返回base64，默认返回文件下载
     """
     try:
-        import httpx
-        
         # 获取图片数据
         image_data = None
         
@@ -704,11 +705,10 @@ async def crop_image(
             image_data = await file.read()
         elif image_url:
             # 从URL下载
-            async with httpx.AsyncClient(timeout=30) as client:
-                response = await client.get(image_url)
-                if response.status_code != 200:
-                    return error_response(400, f"下载图片失败: HTTP {response.status_code}")
-                image_data = response.content
+            response = await fetch_public_url(image_url, follow_redirects=False)
+            if response.status_code != 200:
+                return error_response(400, f"下载图片失败: HTTP {response.status_code}")
+            image_data = response.content
         elif image_base64:
             # 从base64解码
             # 移除可能的data:image/xxx;base64,前缀
@@ -762,6 +762,12 @@ async def crop_image(
                 "filename": filename
             })
             
+    except UnsafeURLError:
+        return Response(content="Destination not allowed", status_code=403)
+    except ResponseTooLarge:
+        return Response(content="Upstream response is too large", status_code=413)
+    except httpx.HTTPError:
+        return Response(content="Upstream request failed", status_code=502)
     except ValueError as e:
         return error_response(400, str(e))
     except Exception as e:
@@ -824,7 +830,8 @@ async def proxy_remote_image(
     width: Optional[int] = Query(None, description="目标宽度"),
     height: Optional[int] = Query(None, description="目标高度"),
     mode: CropMode = Query("center", description="裁剪方式"),
-    output_format: str = Query("png", description="输出格式：png, jpeg, webp")
+    output_format: str = Query("png", description="输出格式：png, jpeg, webp"),
+    current_user: dict = Depends(get_current_user_or_ak)
 ):
     """
     代理下载远程图片，支持裁剪
@@ -836,14 +843,27 @@ async def proxy_remote_image(
     - output_format: 输出格式
     """
     try:
-        import httpx
-        
         # 下载图片
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.get(url)
-            if response.status_code != 200:
-                return error_response(400, f"下载图片失败: HTTP {response.status_code}")
-            image_data = response.content
+        response = await fetch_public_url(url)
+        if response.status_code != 200:
+            return error_response(400, f"下载图片失败: HTTP {response.status_code}")
+        image_data = response.content
+
+        # A failed image parse must not turn this endpoint into a generic proxy.
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(image_data)) as img:
+                    original_size = img.size
+                    image_format = img.format
+                    image_media_type = Image.MIME.get(image_format)
+                    if image_format not in {"PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF", "ICO"}:
+                        raise ValueError("Unsupported image format")
+                    if not image_media_type or original_size[0] * original_size[1] > 25_000_000:
+                        raise ValueError("Unsupported image")
+                    img.verify()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
+            return Response(content="Upstream content is not a supported image", status_code=400)
         
         # 判断是否需要裁剪
         if aspect_ratio or (width and height):
@@ -859,17 +879,8 @@ async def proxy_remote_image(
         else:
             # 不裁剪，直接返回原图
             cropped_data = image_data
-            try:
-                img = Image.open(io.BytesIO(image_data))
-                original_size = img.size
-                new_size = img.size
-                # 尝试从图片或URL推断格式
-                img_format = img.format.lower() if img.format else "png"
-                if img_format in ["jpeg", "jpg", "png", "webp"]:
-                    output_format = img_format if img_format != "jpg" else "jpeg"
-            except Exception:
-                original_size = (0, 0)
-                new_size = (0, 0)
+            new_size = original_size
+            output_format = image_format.lower()
         
         # 确定MIME类型
         mime_map = {
@@ -879,6 +890,8 @@ async def proxy_remote_image(
             "webp": "image/webp"
         }
         media_type = mime_map.get(output_format.lower(), "image/png")
+        if not (aspect_ratio or (width and height)):
+            media_type = image_media_type
         
         # 从URL提取文件名
         from urllib.parse import urlparse, unquote
@@ -896,6 +909,7 @@ async def proxy_remote_image(
             media_type=media_type,
             headers={
                 "Content-Disposition": f'inline; filename="{original_filename}"',
+                "X-Content-Type-Options": "nosniff",
                 "X-Original-Width": str(original_size[0]),
                 "X-Original-Height": str(original_size[1]),
                 "X-New-Width": str(new_size[0]),
@@ -903,7 +917,13 @@ async def proxy_remote_image(
             }
         )
         
+    except UnsafeURLError:
+        return Response(content="Destination not allowed", status_code=403)
+    except ResponseTooLarge:
+        return Response(content="Upstream response is too large", status_code=413)
+    except httpx.HTTPError:
+        return Response(content="Upstream request failed", status_code=502)
     except ValueError as e:
         return error_response(400, str(e))
-    except Exception as e:
-        return error_response(500, f"图片处理失败: {str(e)}")
+    except Exception:
+        return Response(content="Image processing failed", status_code=500)
