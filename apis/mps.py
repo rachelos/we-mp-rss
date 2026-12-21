@@ -494,7 +494,9 @@ async def add_mp(
         
         import base64
         mpx_id = base64.b64decode(mp_id).decode("utf-8")
-        local_avatar_path = f"{save_avatar_locally(avatar)}"
+        # 未传 avatar 时 save_avatar_locally 返回 None；此前用 f-string 拼成
+        # 字符串 "None" 落库，前端 <img src="None"> 必然坏图。保留 None/NULL 语义。
+        local_avatar_path = save_avatar_locally(avatar) or None
         
         # 检查公众号是否已存在
         existing_feed = session.query(Feed).filter(Feed.faker_id == mp_id).first()
