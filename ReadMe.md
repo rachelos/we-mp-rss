@@ -83,7 +83,7 @@ A tool for subscribing to and managing WeChat Official Account content, providin
 
 # ❤️ Sponsorship
 If you find We-MP-RSS helpful, feel free to buy me a beer!<br/>
-<img src="docs/赞赏码.jpg" width=180/>
+<img src="https://magicclean.csol.store/donation.jpg" width=180/>
 [Paypal](https://www.paypal.com/ncp/payment/PUA72WYLAV5KW)
 
 ## Screenshots
