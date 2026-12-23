@@ -17,7 +17,7 @@ import requests
 import time
 import random
 from core.wx.base import WxGather
-from core.print import print_error, print_info, print_warning
+from core.print import print_error, print_info, print_warning, print_success
 from core.log import logger
 
 
