@@ -1,5 +1,6 @@
 import re
 import os
+import ast
 from typing import Any, Dict, List, Union
 # """
 # 模板引擎使用示例
@@ -854,16 +855,56 @@ class TemplateParser:
         }
         return safe_builtins
 
+    # 表达式黑名单关键词（第一层防线，快速拒绝；AST 结构校验为第二层防线）
+    _FORBIDDEN_KEYWORDS = [
+        'import', 'open', 'exec', 'eval', 'system', 'subprocess',
+        '__import__', 'getattr', 'setattr', 'delattr', 'compile',
+        'globals', 'locals', 'vars', 'dir', 'help', 'reload',
+        'input', 'file', 'execfile', 'exit', 'quit'
+    ]
+
     def _is_safe_expression(self, expr: str) -> bool:
-        """Check if an expression contains potentially dangerous operations."""
-        forbidden = [
-            'import', 'open', 'exec', 'eval', 'system', 'subprocess',
-            '__import__', 'getattr', 'setattr', 'delattr', 'compile',
-            'globals', 'locals', 'vars', 'dir', 'help', 'reload',
-            'input', 'file', 'execfile', 'reload', 'exit', 'quit'
-        ]
+        """Check if an expression contains potentially dangerous operations.
+
+        安全加固：双层校验，防止 eval/exec 沙箱逃逸：
+        1. 子串黑名单（快速拒绝明显危险的表达式）；
+        2. AST 结构校验：禁止 import、全局/非局部声明、lambda，
+           禁止访问以下划线开头的属性或变量名，从而阻断
+           ``().__class__.__base__.__subclasses__()`` 这类
+           不含黑名单关键词的 dunder 属性链逃逸攻击。
+        """
         expr_lower = expr.lower()
-        return not any(keyword in expr_lower for keyword in forbidden)
+        if any(keyword in expr_lower for keyword in self._FORBIDDEN_KEYWORDS):
+            return False
+
+        # 第二层防线：AST 结构校验
+        parse_expr = expr.strip()
+        if parse_expr.startswith('='):
+            # 函数调用语法 "= expr" 先去掉前缀再解析
+            parse_expr = parse_expr[1:].strip()
+        try:
+            mode = 'exec' if '\n' in parse_expr else 'eval'
+            tree = ast.parse(parse_expr, mode=mode)
+        except SyntaxError:
+            return False
+
+        for node in ast.walk(tree):
+            # 禁止导入模块
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                return False
+            # 禁止修改全局/闭包作用域
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                return False
+            # 禁止访问私有/dunder 属性（沙箱逃逸的关键途径）
+            if isinstance(node, ast.Attribute) and node.attr.startswith('_'):
+                return False
+            # 禁止私有变量名（如 __builtins__）
+            if isinstance(node, ast.Name) and node.id.startswith('_'):
+                return False
+            # 禁止 lambda，减少攻击面
+            if isinstance(node, ast.Lambda):
+                return False
+        return True
 
     def _evaluate_condition(self, condition: str, context: Dict[str, Any]) -> tuple:
         """

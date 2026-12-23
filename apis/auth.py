@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from datetime import timedelta
+import time
 from core.auth import (
     authenticate_user,
     create_access_token,
@@ -329,8 +330,13 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
 
 
+# 密码重置请求限流: {client_ip: 上次请求时间戳(monotonic)}，防止恶意触发通知轰炸
+_reset_request_throttle = {}
+_RESET_REQUEST_INTERVAL_SECONDS = 60
+
+
 @router.post("/password/reset-request", summary="请求密码重置验证码")
-async def request_password_reset(req: RequestResetCodeRequest):
+async def request_password_reset(req: RequestResetCodeRequest, request: Request):
     """
     请求密码重置验证码
     
@@ -347,6 +353,16 @@ async def request_password_reset(req: RequestResetCodeRequest):
     ```
     """
     try:
+        # 安全加固：按客户端 IP 限流，防止恶意刷验证码/通知轰炸
+        client_ip = request.client.host if request.client else "unknown"
+        _last_req = _reset_request_throttle.get(client_ip)
+        if _last_req is not None and (time.monotonic() - _last_req) < _RESET_REQUEST_INTERVAL_SECONDS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=error_response(code=42901, message="请求过于频繁，请1分钟后再试")
+            )
+        _reset_request_throttle[client_ip] = time.monotonic()
+
         # 检查用户是否存在
         user = get_user(req.username)
         if not user:

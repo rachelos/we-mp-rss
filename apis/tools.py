@@ -452,12 +452,17 @@ async def delete_export_file(
             return error_response(400, "文件名和公众号ID不能为空")
         
         # 构建文件路径并做路径归一化及安全检测
+        docs_root = os.path.realpath("./data/docs")
         base_path = os.path.realpath(f"./data/docs/{request.mp_id}/")
         unsafe_path = os.path.join(base_path, request.filename)
         safe_path = os.path.realpath(os.path.normpath(unsafe_path))
-        
-        # 安全检查：确保文件在指定目录内，防止路径遍历攻击
-        if not safe_path.startswith(base_path):
+
+        # 安全检查1：mp_id 归一化后必须仍在 data/docs 内（防止 mp_id 携带 ../ 穿越）
+        if not (base_path == docs_root or base_path.startswith(docs_root + os.sep)):
+            return error_response(403, "无权限删除该文件")
+        # 安全检查2：确保文件在指定目录内，防止路径遍历攻击
+        # 注意：前缀必须拼接 os.sep，否则同名前缀的兄弟目录（如 MP1_backup）可通过校验
+        if not safe_path.startswith(base_path + os.sep):
             return error_response(403, "无权限删除该文件")
         
         # 只允许删除.zip文件

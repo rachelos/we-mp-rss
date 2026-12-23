@@ -38,6 +38,10 @@ def init_user(_db: Db):
           ))
           session.commit()
           print_info(f"初始化用户成功,请使用以下凭据登录：{username}")
+          # 安全提示：默认弱密码风险高，公网部署极易被暴力破解
+          if password == "admin@123":
+              print_info("⚠️  安全警告：当前使用默认密码 admin@123 创建管理员账户！")
+              print_info("   请登录系统后立即修改密码，或通过环境变量 PASSWORD 设置强密码后重新初始化。")
     except Exception as e:
         # print_error(f"Init error: {str(e)}")
         pass

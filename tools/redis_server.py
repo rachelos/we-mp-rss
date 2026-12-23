@@ -688,7 +688,7 @@ class MemoryStore:
 class RedisServer:
     """Redis 服务端"""
     
-    def __init__(self, host: str = '0.0.0.0', port: int = 6379, 
+    def __init__(self, host: str = '127.0.0.1', port: int = 6379, 
                  max_memory_mb: int = 128, password: Optional[str] = None):
         self.host = host
         self.port = port
@@ -1295,6 +1295,12 @@ db0:keys={len(self.store.data)},expires={len(self.store.expires)}
         self.server_socket.settimeout(1)
         self.running = True
         
+        # 安全告警：无密码监听所有网卡存在未授权访问风险
+        if self.host in ('0.0.0.0', '::') and not self.password:
+            print("[WARN] ⚠️  安全警告: Redis 正在无密码监听所有网卡(0.0.0.0)，局域网内任何主机均可读写数据！")
+            print("[WARN]    建议: 1) 将 redis.server.host 改为 127.0.0.1（默认）  2) 或设置 REDIS_SERVER_PASSWORD 强密码")
+            print("-" * 50)
+        
         print(f"[INFO] Redis 服务启动于 {self.host}:{self.port}")
         print(f"[INFO] 最大内存: {self.store.max_memory // 1024 // 1024}MB")
         print(f"[INFO] 密码保护: {'是' if self.password else '否'}")
@@ -1384,7 +1390,7 @@ def expand_env_vars(value: Any) -> Any:
     return value
 
 def create_redis_server(
-    host: str = '0.0.0.0',
+    host: str = '127.0.0.1',
     port: int = 6379,
     max_memory_mb: int = 128,
     password: Optional[str] = None,
@@ -1421,7 +1427,7 @@ def create_redis_server(
         server_config = redis_config.get('server', {})
         
         # 配置文件中的值作为默认值，参数优先
-        host = host if host != '0.0.0.0' else expand_env_vars(server_config.get('host', host))
+        host = host if host != '127.0.0.1' else expand_env_vars(server_config.get('host', host))
         port = port if port != 6379 else int(expand_env_vars(server_config.get('port', port)))
         max_memory_mb = max_memory_mb if max_memory_mb != 128 else int(expand_env_vars(server_config.get('max_memory', max_memory_mb)))
         if password is None:
@@ -1438,7 +1444,7 @@ def create_redis_server(
 
 
 def run_redis_server(
-    host: str = '0.0.0.0',
+    host: str = '127.0.0.1',
     port: int = 6379,
     max_memory_mb: int = 128,
     password: Optional[str] = None,
@@ -1526,7 +1532,7 @@ def start_redis_server():
     server_config = redis_config.get('server', {})
     
     # 合并命令行参数和配置文件 (命令行优先)
-    host = args.host if args.host is not None else expand_env_vars(server_config.get('host', '0.0.0.0'))
+    host = args.host if args.host is not None else expand_env_vars(server_config.get('host', '127.0.0.1'))
     port = args.port if args.port is not None else expand_env_vars(server_config.get('port', 6379))
     max_memory = args.max_memory if args.max_memory is not None else expand_env_vars(server_config.get('max_memory', 128))
     password = args.password if args.password is not None else expand_env_vars(server_config.get('password', ''))

@@ -71,10 +71,16 @@ app = FastAPI(
 )
 
 # CORS配置
+# 安全加固：通配符 Origin 与 allow_credentials=True 不能同时使用
+# （带凭据的通配符配置会让任意网站跨域读取响应，构成 CSRF/数据窃取风险）。
+# 默认使用 "*" 且禁用凭据；如前端需要携带 Cookie 跨域访问，
+# 请通过环境变量 CORS_ORIGINS 显式配置可信 Origin 白名单（逗号分隔）。
+_cors_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "*").split(",") if o.strip()] or ["*"]
+_cors_allow_all = _cors_origins == ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=not _cors_allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
 )

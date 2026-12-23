@@ -724,13 +724,17 @@ def authenticate_cascade_node(api_key: str, secret_key: str) -> Optional[dict]:
 
 # ===== 密码找回相关功能 =====
 
-import random
 import string
+
+# 验证码错误尝试限制：连续失败达到上限后验证码立即作废，防止在线暴力破解
+_MAX_RESET_CODE_ATTEMPTS = 5
+# 验证码失败次数记录 (格式: {username: failed_attempts})
+_reset_code_failures = {}
 
 
 def generate_reset_code() -> str:
-    """生成6位数字验证码"""
-    return ''.join(random.choices(string.digits, k=6))
+    """生成6位数字验证码（使用密码学安全随机源，防止随机数被预测）"""
+    return ''.join(secrets.choice(string.digits) for _ in range(6))
 
 
 def create_password_reset_code(username: str) -> str:
@@ -745,6 +749,8 @@ def create_password_reset_code(username: str) -> str:
     _cleanup_expired_cache()
     code = generate_reset_code()
     _password_reset_codes[username] = (code, datetime.utcnow())
+    # 签发新验证码时重置失败计数
+    _reset_code_failures.pop(username, None)
     return code
 
 
@@ -768,14 +774,24 @@ def verify_reset_code(username: str, code: str) -> bool:
     # 检查验证码是否过期
     if (datetime.utcnow() - created_time).total_seconds() > _PASSWORD_RESET_CODE_TTL:
         del _password_reset_codes[username]
+        _reset_code_failures.pop(username, None)
         return False
     
-    # 验证码匹配
-    if stored_code == code:
+    # 安全加固：限制失败次数，连续失败达到上限后验证码作废，防止在线暴力破解
+    failures = _reset_code_failures.get(username, 0)
+    if failures >= _MAX_RESET_CODE_ATTEMPTS:
+        del _password_reset_codes[username]
+        _reset_code_failures.pop(username, None)
+        return False
+    
+    # 验证码匹配（恒定时间比较，防止时序攻击）
+    if secrets.compare_digest(str(stored_code), str(code)):
         # 验证成功后删除验证码
         del _password_reset_codes[username]
+        _reset_code_failures.pop(username, None)
         return True
     
+    _reset_code_failures[username] = failures + 1
     return False
 
 

@@ -2,6 +2,7 @@ import yaml
 import sys
 import os
 import argparse
+import base64
 from string import Template
 from core.print import print_warning, print_error,print_info
 from .file import FileCrypto
@@ -39,13 +40,12 @@ class Config:
         args, _ = parser.parse_known_args()
         return args
     def _encrypt(self, data):
-        """加密数据"""
+        """加密数据（密文为二进制，使用 base64 转为可存储文本）"""
         if not self.encryption_enabled or not hasattr(self, 'crypto'):
             return data
         try:
-            if isinstance(data, str):
-                return self.crypto.encrypt(data.encode('utf-8')).decode('utf-8')
-            return self.crypto.encrypt(data).decode('utf-8')
+            raw = data.encode('utf-8') if isinstance(data, str) else data
+            return base64.b64encode(self.crypto.encrypt(raw)).decode('ascii')
         except Exception as e:
             print(f"加密失败: {e}")
             return data
@@ -56,8 +56,9 @@ class Config:
             return data
         try:
             if isinstance(data, str):
-                return self.crypto.decrypt(data.encode('utf-8')).decode('utf-8')
-            return self.crypto.decrypt(data).decode('utf-8')
+                data = base64.b64decode(data.encode('utf-8'))
+            result = self.crypto.decrypt(data)
+            return result.decode('utf-8') if isinstance(result, bytes) else result
         except Exception as e:
             print(f"解密失败: {e}")
             return data  # 解密失败返回原始数据
