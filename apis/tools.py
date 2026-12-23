@@ -18,6 +18,7 @@ import uuid
 import base64
 import warnings
 import httpx
+from core.print import print_error
 
 # 导入导出工具
 from tools.mdtools.export import export_md_to_doc, process_articles

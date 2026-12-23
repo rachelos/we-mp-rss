@@ -17,6 +17,7 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta
+import httpx
 from typing import Dict, List, Optional
 from core.db import DB
 from core.models.cascade_node import CascadeNode
@@ -121,8 +122,6 @@ class CascadeTaskDispatcher:
             allocation_id: 任务分配ID
             feed_count: 公众号数量
         """
-        import httpx
-        
         session = DB.get_session()
         try:
             # 获取在线子节点
